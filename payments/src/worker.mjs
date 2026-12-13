@@ -52,7 +52,7 @@ async function stripeRequest(env,path,params,key){
   const headers={Authorization:"Bearer "+env.STRIPE_SECRET_KEY};
   if(params){headers["Content-Type"]="application/x-www-form-urlencoded";headers["Idempotency-Key"]=key;}
   let res;
-  try{res=await fetch("https://api.stripe.com/v1/"+path,{method:params?"POST":"GET",headers,body:params,signal:AbortSignal.timeout(15000)});}catch{fail(502,"stripe_unavailable");}
+  try{res=await fetch("https://api.stripe.com/v1/"+path,{method:params?"POST":"GET",headers,body:params,redirect:"error",signal:AbortSignal.timeout(15000)});}catch{fail(502,"stripe_unavailable");}
   if(!res.ok)fail(502,"stripe_checkout_failed");
   return res.json();
 }
@@ -215,6 +215,21 @@ async function stripeWebhook(req,env){
       .bind(e.id,e.type,digest,sessionId,row.revision,s.state,s.currency,s.total,s.refunded,s.pending,s.intent,Date.now()).run();
   }catch{fail(409,"stripe_reconcile_retry");}
   return {received:true};
+}
+async function stripeClaim(req,env){
+  if(!fulfillmentReady(env))fail(503,"stripe_fulfillment_unavailable");
+  const x=await body(req);
+  if(!x||Object.keys(x).join(",")!=="token"||typeof x.token!=="string"||!uuid.test(x.token)||x.token.length!==36)fail(400,"invalid_token");
+  const row=await stripeFind(env,await hash(x.token));
+  if(!row||!row.session_id||row.price_id!==stripePrices[row.edition])fail(404,"order_not_found");
+  try{return await bridge(env,'claim',{session_id:row.session_id,token_hash:row.token_hash,edition:row.edition})}catch{fail(409,"license_not_available")}
+}
+async function webhook(req,env){
+  if(req.method!=="POST")return json({error:"method_not_allowed"},405);
+  if(!fulfillmentReady(env))return json({error:"not_enabled"},503);
+  let event;try{event=await verifyStripeEvent(req,env.STRIPE_WEBHOOK_SECRET)}catch{return json({error:"invalid_signature_or_event"},400)}
+  try{await handleStripeEvent(event,env,stripePrices,stripeRequest);return json({received:true})}
+  catch{return json({error:"fulfillment_retry_required"},503)}
 }
 function json(x,status=200,cors){
   const headers={"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Vary":"Origin"};
