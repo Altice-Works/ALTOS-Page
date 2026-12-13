@@ -44,6 +44,7 @@ Stripe Tax Settingsはactive、既定tax_behaviorはinferred_by_currency。Stand
 | DOMAIN | https://3582457723.github.io/ALTOS-Page/ | 実際のHTTPS公式サイトベース |
 | SITE_BASE | 同上 | 公式サイトOrigin |
 | TERMS_URL | 空 | 実在する販売条件・返金・問い合わせページの同一Origin HTTPS URL |
+| STRIPE_SUPPORT_PRICE_ID | 空 | 登録した本番の追加5年サポートのPrice ID（任意） |
 | STRIPE_SECRET_KEY | 未登録 | 本番用 sk_live_ 秘密鍵（Worker secret） |
 | STRIPE_WEBHOOK_SECRET | 未登録 | 本番Webhookの署名鍵 whsec_（Worker secret） |
 | ALTOS_PAYMENT_API | 空 | デプロイしたWorkerのHTTPS Origin |

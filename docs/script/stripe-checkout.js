@@ -6,20 +6,20 @@ let api;try{const u=new URL(window.ALTOS_PAYMENT_API);if(u.protocol==="https:"&&
 const t=(ja,en)=>document.documentElement.lang.toLowerCase().startsWith("en")?en:ja;
 const names={standard:"ALTOS Standard",pro:"ALTOS Pro",screator:"ALTOS SCreator"};
 const valid=e=>Object.hasOwn(names,e);
-const key=e=>"altos-stripe-live-v1:"+e;
+const key=(e,s=false)=>"altos-stripe-live-v1:"+e+(s?"-support":"");
 async function request(path,data){
  const res=await fetch(api+path,{method:data?"POST":"GET",headers:data?{"Content-Type":"application/json"}:{},body:data?JSON.stringify(data):undefined,credentials:"omit",cache:"no-store",referrerPolicy:"no-referrer",signal:AbortSignal.timeout(20000)});
  const value=await res.json();if(!res.ok)throw Error(value.error||"request_failed");return value;
 }
-function navigate(data,edition){
- if(data.edition!==edition||typeof data.session_id!=="string"||!data.session_id.startsWith("cs_live_"))throw Error("invalid_session");
+function navigate(data,edition,support=false){
+ if(data.edition!==edition||!!data.support!==support||typeof data.session_id!=="string"||!data.session_id.startsWith("cs_live_"))throw Error("invalid_session");
  if(data.status!=="open")return false;
  const url=new URL(data.url);if(url.origin!=="https://checkout.stripe.com"||url.username||url.password)throw Error("invalid_url");
  location.assign(url.href);return true;
 }
 if(button){
  const note=$("stripe-note"),agree=$("stripe-agree"),terms=$("stripe-terms"),support=$("purchase-support");
- let enabled=false,busy=false;
+ let enabled=false,busy=false,supportEnabled=false;
  const edition=()=>document.querySelector('input[name="edition"]:checked')?.value;
  function render(){
   button.disabled=!enabled||busy||support.checked||!agree.checked||!valid(edition());
@@ -29,31 +29,31 @@ if(button){
  support.addEventListener("change",render);agree.addEventListener("change",render);
  document.querySelectorAll('input[name="edition"]').forEach(el=>el.addEventListener("change",render));
  button.addEventListener("click",async()=>{
-  const e=edition();if(busy||!enabled||!agree.checked||support.checked||!valid(e))return;
+  const e=edition(),s=support.checked;if(busy||!enabled||!agree.checked||(support.checked&&!supportEnabled)||!valid(e))return;
   busy=true;render();let leaving=false;
   try{
-   let token=localStorage.getItem(key(e));if(!token){token=crypto.randomUUID();localStorage.setItem(key(e),token);}
-   const data=await request("/api/create-checkout-session",{token,edition:e,support:false});
-   if(navigate(data,e)){leaving=true;return;}
-   location.assign("stripe-result/#"+e);leaving=true;
+   let token=localStorage.getItem(key(e,s));if(!token){token=crypto.randomUUID();localStorage.setItem(key(e,s),token);}
+   const data=await request("/api/create-checkout-session",{token,edition:e,support:s});
+   if(navigate(data,e,s)){leaving=true;return;}
+   location.assign("stripe-result/#"+e+(s?"-support":""));leaving=true;
   }catch{note.textContent=t("決済を開始できません。同じ注文で再試行してください。","Could not start checkout. Retry the same order.");}
-  finally{if(!leaving){busy=false;button.disabled=!enabled||support.checked||!agree.checked||!valid(edition());}}
+  finally{if(!leaving){busy=false;button.disabled=!enabled||(support.checked&&!supportEnabled)||!agree.checked||!valid(edition());}}
  });
  async function configure(){
   if(!api){render();return;}
-  try{const c=await request("/config"),u=new URL(c.stripeTermsUrl);if(c.stripeEnabled===true&&u.origin===location.origin&&u.protocol==="https:"){terms.href=u.href;terms.hidden=false;enabled=true;agree.disabled=false;}}catch{}
+  try{const c=await request("/config"),u=new URL(c.stripeTermsUrl);if(c.stripeEnabled===true&&u.origin===location.origin&&u.protocol==="https:"){terms.href=u.href;terms.hidden=false;enabled=true;supportEnabled=c.stripeSupportEnabled===true;agree.disabled=false;}}catch{}
   busy=false;render();
  }
  window.addEventListener("pageshow",e=>{if(e.persisted){enabled=false;configure();}});configure();
 }
 if(result){
  const title=$("stripe-result-title"),detail=$("stripe-result-detail"),refresh=$("stripe-result-refresh"),resume=$("stripe-result-resume"),newOrder=$("stripe-result-new"),back=$("stripe-result-back");
- const edition=location.hash.slice(1),claim=$("stripe-license-claim"),credentials=$("stripe-license-credentials"),claimNote=$("stripe-license-note");
+ const fragment=location.hash.slice(1),support=fragment.endsWith("-support"),edition=support?fragment.slice(0,-8):fragment;
  // The redirect query is not proof of payment. Never authorize by session_id in the URL.
  try{history.replaceState(history.state,"",location.pathname+location.hash);}catch{}
  let token,busy=false,latest=null;
- try{if(valid(edition))token=localStorage.getItem(key(edition));}catch{}
- if(valid(edition)){back.href="../?edition="+edition;$("stripe-result-product").textContent=names[edition];}
+ try{if(valid(edition))token=localStorage.getItem(key(edition,support));}catch{}
+ if(valid(edition)){back.href="../?edition="+edition+(support?"&support=1":"");$("stripe-result-product").textContent=names[edition]+(support?" + 5年サポート":"");}
  function show(ja,en,a,b){title.textContent=t(ja,en);detail.textContent=t(a,b);}
  async function check(){
   if(!api||!token||busy)return;
@@ -85,8 +85,8 @@ if(result){
  });
  window.addEventListener("pagehide",()=>{credentials.textContent="";credentials.hidden=true;});
  refresh.addEventListener("click",check);
- resume.addEventListener("click",()=>{if(!busy&&latest?.status==="open"){try{navigate(latest,edition);}catch{check();}}});
- newOrder.addEventListener("click",()=>{if(latest?.status!=="expired"||busy)return;try{if(localStorage.getItem(key(edition))===token)localStorage.removeItem(key(edition));location.assign(back.href);}catch{}});
+ resume.addEventListener("click",()=>{if(!busy&&latest?.status==="open"){try{navigate(latest,edition,support);}catch{check();}}});
+ newOrder.addEventListener("click",()=>{if(latest?.status!=="expired"||busy)return;try{if(localStorage.getItem(key(edition,support))===token)localStorage.removeItem(key(edition,support));location.assign(back.href);}catch{}});
  if(api&&token){refresh.disabled=false;check();}else show("注文照会情報がありません","Order lookup unavailable","決済を開始したブラウザで確認してください。","Use the browser where you started checkout.");
 }
 })();
