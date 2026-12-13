@@ -1,3 +1,4 @@
+import {fulfillmentReady,verifyStripeEvent,handleStripeEvent,bridge} from './stripe-fulfillment.mjs';
 // Stripe-only sales; legacy bank order lookup remains read-only.
 const catalog=Object.freeze({standard:1000,pro:1500,screator:1650});
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -35,13 +36,14 @@ export const stripePrices=Object.freeze({
   screator:"price_1Ul1jT3mT3MBVeYdJNSTmV6d"
 });
 function stripeReady(env){
-  if(env.STRIPE_CHECKOUT_ENABLED!=="true"||env.STRIPE_LIVE_APPROVED!=="true"||!/^sk_live_/.test(env.STRIPE_SECRET_KEY||"")||!/^whsec_/.test(env.STRIPE_WEBHOOK_SECRET||""))return false;
+  if(!fulfillmentReady(env)||env.STRIPE_CHECKOUT_ENABLED!=="true"||env.STRIPE_LIVE_APPROVED!=="true"||!/^sk_live_/.test(env.STRIPE_SECRET_KEY||"")||!/^whsec_/.test(env.STRIPE_WEBHOOK_SECRET||""))return false;
   try{
     const site=new URL(env.DOMAIN),terms=new URL(env.TERMS_URL);
     return site.protocol==="https:"&&site.origin===origin(env)&&!site.username&&!site.password&&!site.search&&!site.hash&&terms.origin===site.origin&&!terms.username&&!terms.password;
   }catch{return false;}
 }
-function supportConfigured(env){return /^price_[A-Za-z0-9]+$/.test(env.STRIPE_SUPPORT_PRICE_ID||"")&&!Object.values(stripePrices).includes(env.STRIPE_SUPPORT_PRICE_ID);}
+// License core currently verifies exactly one product line. Do not sell unsupported entitlements.
+function supportConfigured(_env){return false;}
 export function stripeSelection(x,env={}){
   const s=selection(x);
   if(s.support&&!supportConfigured(env))fail(400,"stripe_support_unavailable");
@@ -128,13 +130,6 @@ export async function verifyStripeSignature(bytes,header,secret,now=Date.now()){
   }
   return false;
 }
-async function webhookBytes(req){
-  if(!req.body)fail(400,"invalid_event");
-  const reader=req.body.getReader(),parts=[];let size=0;
-  try{while(true){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>262144){await reader.cancel();fail(413,"too_large");}parts.push(value);}}
-  finally{reader.releaseLock();}
-  const bytes=new Uint8Array(size);let offset=0;for(const p of parts){bytes.set(p,offset);offset+=p.length;}return bytes;
-}
 const checkoutEvents=new Set(["checkout.session.completed","checkout.session.async_payment_succeeded","checkout.session.async_payment_failed","checkout.session.expired"]);
 const refundEvents=new Set(["charge.refunded","refund.created","refund.updated","refund.failed"]);
 const money=n=>Number.isSafeInteger(n)&&n>=0;
@@ -180,13 +175,20 @@ async function snapshot(env,session,row){
   return {state,currency:session.currency,total:session.amount_total,refunded,pending,intent};
 }
 async function stripeWebhook(req,env){
-  if(!/^sk_live_/.test(env.STRIPE_SECRET_KEY||"")||!/^whsec_/.test(env.STRIPE_WEBHOOK_SECRET||""))fail(503,"stripe_webhook_not_configured");
-  const bytes=await webhookBytes(req);
-  if(!await verifyStripeSignature(bytes,req.headers.get("stripe-signature"),env.STRIPE_WEBHOOK_SECRET))fail(400,"invalid_signature");
-  let e;try{e=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));}catch{fail(400,"invalid_event");}
-  if(e?.livemode!==true||!/^evt_[A-Za-z0-9_]+$/.test(e.id||""))fail(400,"invalid_event");
+  if(!fulfillmentReady(env)||!/^sk_live_/.test(env.STRIPE_SECRET_KEY||""))fail(503,"stripe_webhook_not_configured");
+  let e;try{e=await verifyStripeEvent(req,env.STRIPE_WEBHOOK_SECRET);}catch{fail(400,"invalid_signature_or_event");}
+  if(e.type==="charge.dispute.created"){
+    // The private core creates a durable review block, including if no license exists yet.
+    await handleStripeEvent(e,env,stripePrices,stripeRequest);
+    return {received:true};
+  }
   if(!checkoutEvents.has(e.type)&&!refundEvents.has(e.type))return {received:true};
-  if(await env.DB.prepare("SELECT event_id FROM stripe_webhook_events WHERE event_id=?").bind(e.id).first())return {received:true,duplicate:true};
+  const previous=await env.DB.prepare("SELECT token_hash FROM stripe_webhook_events WHERE event_id=?").bind(e.id).first();
+  if(previous){
+    // Re-run the idempotent bridge after a failed/ambiguous cross-service call.
+    await reconcileLicense(env,previous.token_hash);
+    return {received:true,duplicate:true};
+  }
   const object=e.data?.object;let sessionId,digest;
   if(checkoutEvents.has(e.type)){
     sessionId=object?.id;digest=object?.client_reference_id;
@@ -214,22 +216,29 @@ async function stripeWebhook(req,env){
     await env.DB.prepare("INSERT INTO stripe_webhook_events(event_id,event_type,token_hash,session_id,expected_revision,payment_state,currency,amount_total,amount_refunded,refund_pending,payment_intent_id,processed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_id) DO NOTHING")
       .bind(e.id,e.type,digest,sessionId,row.revision,s.state,s.currency,s.total,s.refunded,s.pending,s.intent,Date.now()).run();
   }catch{fail(409,"stripe_reconcile_retry");}
+  await reconcileLicense(env,digest);
   return {received:true};
+}
+async function reconcileLicense(env,digest){
+  const row=await stripeFind(env,digest);
+  if(!row)fail(409,"stripe_order_not_found");
+  // Zero-total and add-on orders require manual review until the core supports them.
+  try{
+    if(row.payment_intent_id&&["refund_pending","partially_refunded","refunded"].includes(row.payment_state)){
+      await bridge(env,"block",{payment_intent:row.payment_intent_id,reason:"billing"});
+    }else if(row.payment_state==="paid"&&!row.support){
+      await bridge(env,"fulfill",{session_id:row.session_id,token_hash:row.token_hash,edition:row.edition});
+    }
+  }catch{fail(503,"license_reconciliation_required");}
 }
 async function stripeClaim(req,env){
   if(!fulfillmentReady(env))fail(503,"stripe_fulfillment_unavailable");
   const x=await body(req);
-  if(!x||Object.keys(x).join(",")!=="token"||typeof x.token!=="string"||!uuid.test(x.token)||x.token.length!==36)fail(400,"invalid_token");
+  if(!x||Object.keys(x).join(",")!=="token"||typeof x.token!=="string"||x.token.length!==36||!uuid.test(x.token))fail(400,"invalid_token");
   const row=await stripeFind(env,await hash(x.token));
   if(!row||!row.session_id||row.price_id!==stripePrices[row.edition])fail(404,"order_not_found");
-  try{return await bridge(env,'claim',{session_id:row.session_id,token_hash:row.token_hash,edition:row.edition})}catch{fail(409,"license_not_available")}
-}
-async function webhook(req,env){
-  if(req.method!=="POST")return json({error:"method_not_allowed"},405);
-  if(!fulfillmentReady(env))return json({error:"not_enabled"},503);
-  let event;try{event=await verifyStripeEvent(req,env.STRIPE_WEBHOOK_SECRET)}catch{return json({error:"invalid_signature_or_event"},400)}
-  try{await handleStripeEvent(event,env,stripePrices,stripeRequest);return json({received:true})}
-  catch{return json({error:"fulfillment_retry_required"},503)}
+  if(row.payment_state!=="paid"||row.support)fail(409,"license_not_available");
+  try{return await bridge(env,"claim",{session_id:row.session_id,token_hash:row.token_hash,edition:row.edition});}catch{fail(409,"license_not_available");}
 }
 function json(x,status=200,cors){
   const headers={"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Vary":"Origin"};
@@ -241,7 +250,7 @@ export default {async fetch(req,env){
     const path=new URL(req.url).pathname;
     if(path==="/api/stripe-webhook"){if(req.method!=="POST")fail(405,"method_not_allowed");return json(await stripeWebhook(req,env));}
     const expected=origin(env);if(req.headers.get("origin")!==expected)fail(403,"origin_denied");cors=expected;
-    if(!["/config","/orders","/status","/api/create-checkout-session","/api/stripe-status"].includes(path))fail(404,"not_found");
+    if(!["/config","/orders","/status","/api/create-checkout-session","/api/stripe-status","/api/stripe-license"].includes(path))fail(404,"not_found");
     if(req.method==="OPTIONS")return new Response(null,{status:204,headers:{"Access-Control-Allow-Origin":cors,"Access-Control-Allow-Methods":"GET, POST, OPTIONS","Access-Control-Allow-Headers":"Content-Type","Vary":"Origin","Cache-Control":"no-store"}});
     if(req.method==="GET"&&path==="/config"){const {enabled,mode,termsUrl}=config(env);return json({enabled,mode,termsUrl,stripeEnabled:stripeReady(env),stripeSupportEnabled:supportConfigured(env),stripeTermsUrl:stripeReady(env)?env.TERMS_URL:undefined},200,cors);}
     if(req.method!=="POST"||path==="/config")fail(405,"method_not_allowed");
@@ -250,6 +259,7 @@ export default {async fetch(req,env){
     if(!(await limiter.limit({key:req.headers.get("CF-Connecting-IP")||"unknown"})).success)fail(429,"rate_limited");
     if(path==="/api/create-checkout-session")return json(await stripeCheckout(req,env),200,cors);
     if(path==="/api/stripe-status")return json(await stripeStatus(req,env),200,cors);
+    if(path==="/api/stripe-license")return json(await stripeClaim(req,env),200,cors);
     return json(await status(req,env),200,cors);
   }catch(e){return e instanceof ErrorHTTP?json({error:e.message},e.status,cors):json({error:"internal_error"},500,cors);}
 }};

@@ -1,9 +1,9 @@
 # ALTOS Store — Stripe only
 
-新規の決済はStripe本番Checkoutに統一。以前の独自銀行振込・テスト注文の新規受付は廃止済み。旧注文テーブルと監査記録、管理者用照合ツールは過去の記録のために保持する。POST /orders は410、POST /status は過去の注文情報のみ返し、振込先は返さない。既に振込済みの利用者は運用担当者が照合し対応する。旧注文をStripeの注文へ自動移行したり、再請求したりしない。
+New sales use Stripe live Checkout. The old bank/test-order creation API is permanently retired (POST /orders returns 410); the old D1 order records, audit history and historical lookup remain. No new bank instructions are returned. Do not migrate or recharge old orders automatically.
 
-本番の設定・残作業は [STRIPE_INTEGRATION_TODO.md](../STRIPE_INTEGRATION_TODO.md) を参照。実環境では既存D1を維持し、未適用マイグレーションを適用する。既存のWorker名・DB名を変更する必要はない。新しい決済は署名検証付きWebhookと商品提供の実装が完了するまで無効化する。
+The payment ledger verifies signed Stripe events and independently retrieves the current session, line items, PaymentIntent and refund state. It records each event atomically and then requests the existing private License Server to issue one perpetual consumer license for a reconciled paid single-product order. Retries re-use the same order. Zero-total orders need manual review. Additional support cannot be sold until the private license core supports multiple line items. Enterprise is not connected yet.
 
-追加サポートは本番Stripe商品が登録された後に STRIPE_SUPPORT_PRICE_ID を設定。未登録時は購入不可。Enterpriseは個別相談の後Stripe請求書等へ統一する予定（未実装）。
+See [STRIPE_INTEGRATION_TODO.md](../STRIPE_INTEGRATION_TODO.md) and [STRIPE_FULFILLMENT.md](STRIPE_FULFILLMENT.md) for coordinated setup. Preserve existing D1 and Worker names; apply migrations in order. Checkout remains disabled until authorized production configuration and verification are complete. No live charges or sandbox Stripe connections are needed for offline mock tests.
 
-検証: リポジトリルートで node --test payments/test/*.test.mjs。外部Stripeのテスト環境ではなくローカルのモックで検証する。
+Run node --test payments/test/*.test.mjs with Node 24.
